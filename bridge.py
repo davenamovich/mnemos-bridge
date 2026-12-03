@@ -33,6 +33,11 @@ Design:
   member's memories never mix into Dave's.
 - GET /health is unauthenticated and returns no memory content —
   only whether the bridge is configured and the store exists.
+- GET /admin/memory-graph (house token only, 2026-12-03) returns one
+  scope's memory graph — memories in the `mnemos memories --json`
+  shape plus the typed connections between them — read-only from the
+  store, for the operator memory-graph page in whoparmy. Member
+  tokens are NOT accepted here.
 - Logs carry method names and scopes only, never memory content.
 
 Env: PORT (default 8377), MNEMOS_BRIDGE_TOKEN (required, >=16 chars),
@@ -46,9 +51,11 @@ import hmac
 import json
 import os
 import secrets
+import sqlite3
 import subprocess
 import sys
 import threading
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PORT", "8377"))
@@ -116,6 +123,87 @@ def member_person_for_token(presented: str) -> str | None:
         if isinstance(rec, dict) and hmac.compare_digest(digest, str(rec.get("hash", ""))):
             return person
     return None
+
+GRAPH_MAX_NODES = 400  # mirrors the /agents dashboard cap in meme-loop-engine
+_GRAPH_AUTHORS = {"agent": "agent", "person": "person", "tool": "tool", "import": "import"}
+
+
+def read_memory_graph(person: str, project: str) -> dict:
+    """The memory graph for one scope, read straight from the store.
+
+    Read-only (SQLite ``mode=ro``): this never creates or writes the
+    store. Returns the same shape ``mnemos memories --json`` gives the
+    /agents dashboard (id / words / kept / state / alive / author),
+    PLUS the typed connections between the returned memories — the
+    memories payload alone carries no edges, and a graph needs them.
+    Only connections whose BOTH ends are in the returned set are
+    included. Archived memories are counted, not drawn.
+    """
+    empty = {
+        "person": person, "project": project,
+        "memories": [], "connections": [],
+        "counts": {"active": 0, "dormant": 0, "archived": 0},
+        "total": 0, "truncated": False,
+    }
+    if not os.path.exists(DB_PATH):
+        return empty
+    conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+    try:
+        conn.row_factory = sqlite3.Row
+        tables = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        if "engrams" not in tables:
+            return empty
+        scope = (AGENT_ID, person, project)
+        counts = {"active": 0, "dormant": 0, "archived": 0}
+        for row in conn.execute(
+            "SELECT state, COUNT(*) AS n FROM engrams"
+            " WHERE owner_agent_id=? AND person_id=? AND project_scope=?"
+            " GROUP BY state", scope,
+        ):
+            if row["state"] in counts:
+                counts[row["state"]] = int(row["n"])
+        rows = conn.execute(
+            "SELECT id, content, accessibility, state, created_at, author_kind"
+            " FROM engrams"
+            " WHERE owner_agent_id=? AND person_id=? AND project_scope=?"
+            " AND state IN ('active','dormant')"
+            " ORDER BY created_at ASC LIMIT ?",
+            (*scope, GRAPH_MAX_NODES + 1),
+        ).fetchall()
+        truncated = len(rows) > GRAPH_MAX_NODES
+        rows = rows[:GRAPH_MAX_NODES]
+        memories = [{
+            "id": r["id"],
+            "words": (r["content"] or "").strip(),
+            "kept": r["created_at"],
+            "state": r["state"],
+            "alive": round(min(1.0, max(0.0, float(r["accessibility"] or 0.0))), 3),
+            "author": _GRAPH_AUTHORS.get(r["author_kind"] or "", "unknown"),
+        } for r in rows]
+        connections = []
+        ids = [m["id"] for m in memories]
+        if ids and "connections" in tables:
+            marks = ",".join("?" for _ in ids)
+            for r in conn.execute(
+                f"SELECT source_id, target_id, relation, strength FROM connections"
+                f" WHERE source_id IN ({marks}) AND target_id IN ({marks})",
+                (*ids, *ids),
+            ):
+                connections.append({
+                    "source": r["source_id"], "target": r["target_id"],
+                    "relation": r["relation"], "strength": r["strength"],
+                })
+        return {
+            "person": person, "project": project,
+            "memories": memories, "connections": connections,
+            "counts": counts,
+            "total": counts["active"] + counts["dormant"],
+            "truncated": truncated,
+        }
+    finally:
+        conn.close()
+
 
 INIT_MESSAGE = {
     "jsonrpc": "2.0",
@@ -195,7 +283,8 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(code, {"jsonrpc": "2.0", "id": None, "error": {"code": -32000, "message": message}})
 
     def do_GET(self) -> None:
-        if self.path.rstrip("/") in ("/health", ""):
+        path = urllib.parse.urlparse(self.path).path.rstrip("/")
+        if path in ("/health", ""):
             self._send_json(200, {
                 "ok": True,
                 "configured": bool(TOKEN and len(TOKEN) >= 16),
@@ -203,6 +292,29 @@ class Handler(BaseHTTPRequestHandler):
                 "storeExists": os.path.exists(DB_PATH),
                 "memberTokens": len(_load_member_tokens()),
             })
+        elif path == "/admin/memory-graph":
+            # The memory graph (memories + their connections) for one
+            # scope. HOUSE TOKEN ONLY — a member token never reads a
+            # graph, not even its own scope's: this feeds the operator
+            # dashboard in whoparmy (/admin/memory-graph), whose own
+            # operator gate decides who sees it. Logs carry the scope
+            # only, never memory content.
+            if not TOKEN or len(TOKEN) < 16:
+                self._error(503, "bridge not configured (MNEMOS_BRIDGE_TOKEN missing)")
+                return
+            if not self._house_authorized():
+                self._error(401, "unauthorized")
+                return
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            person = (qs.get("person", ["user"])[0] or "user").strip()[:80] or "user"
+            project = (qs.get("project", ["global"])[0] or "global").strip()[:80] or "global"
+            sys.stderr.write("memory-graph person=%s project=%s\n" % (person, project))
+            try:
+                graph = read_memory_graph(person, project)
+            except Exception as err:  # store read failure — shape, not content
+                self._error(502, f"memory graph read failed: {type(err).__name__}")
+                return
+            self._send_json(200, {"ok": True, **graph})
         else:
             self._error(404, "not found")
 
